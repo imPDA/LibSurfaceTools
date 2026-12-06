@@ -589,13 +589,6 @@ function FlexRect:_layoutTooltip()
 
     local informationTooltip = ZO_WorldMap_GetTooltipForMode(ZO_MAP_TOOLTIP_MODE.INFORMATION)
 
-    local claimedBefore = {}
-
-    for _, mode in ipairs(ZO_WORLD_MAP_TOOLTIP_ORDER) do
-        local tt = ZO_WorldMap_GetTooltipForMode(mode)
-        claimedBefore[mode] = tt and not tt:IsHidden()
-    end
-
     local surfacesByMode = {}
     for surface in pairs(self.mouseOver) do
         local info = self.pinTooltipInfo
@@ -616,29 +609,37 @@ function FlexRect:_layoutTooltip()
     end
     if next(surfacesByMode) == nil then return end
 
-    for mode, surfaces in pairs(surfacesByMode) do
-        if not claimedBefore[mode] then
-            if mode == ZO_MAP_TOOLTIP_MODE.KEEP then
-                ZO_WorldMap_GetTooltipForMode(mode):SetHidden(false)
-            else
-                InitializeTooltip(ZO_WorldMap_GetTooltipForMode(mode), self.composite)
+    local infoWasFresh =
+        surfacesByMode[ZO_MAP_TOOLTIP_MODE.INFORMATION] and
+        not informationTooltip:IsHidden() and
+        not (informationTooltip.animation and informationTooltip.animation:IsPlaying()) and
+        informationTooltip.GetOwner and informationTooltip:GetOwner() ~= nil
 
-                -- local control = surfaces[1]:GetControl()
-                -- if control then
-                --     InitializeTooltip(ZO_WorldMap_GetTooltipForMode(mode), control)
-                -- end
-            end
-            if mode == ZO_MAP_TOOLTIP_MODE.INFORMATION then
-                ownInformationTooltip = true
+    for mode, surfaces in pairs(surfacesByMode) do
+        local tt = ZO_WorldMap_GetTooltipForMode(mode)
+        local isFading = tt.animation and tt.animation:IsPlaying()
+        local hasOwner = tt.GetOwner and tt:GetOwner() ~= nil
+        local isFresh  = not tt:IsHidden() and not isFading and hasOwner
+
+        if not isFresh then
+            if mode == ZO_MAP_TOOLTIP_MODE.KEEP then
+                tt:SetHidden(false)
+                if tt.animation then tt.animation:Stop() end
+                tt:SetAlpha(1)
+            else
+                InitializeTooltip(tt, self.composite)
             end
         end
-        -- claimedBefore[mode] == true means vanilla owns it this pass;
-        -- our flag must NOT be set (vanilla's anchoring loop will set g_owns)
+        -- else: vanilla (or us) already populated this frame — append, don't wipe
+
+        if mode == ZO_MAP_TOOLTIP_MODE.INFORMATION then
+            ownInformationTooltip = true
+        end
     end
 
     if surfacesByMode[ZO_MAP_TOOLTIP_MODE.INFORMATION] then
-        if claimedBefore[ZO_MAP_TOOLTIP_MODE.INFORMATION] then
-            informationTooltip:AddVerticalPadding(5)
+        if infoWasFresh then
+            informationTooltip:AddVerticalPadding(5)   -- separator between vanilla and ours
         end
         for _, surface in ipairs(surfacesByMode[ZO_MAP_TOOLTIP_MODE.INFORMATION]) do
             self.pinTooltipInfo.creator(self.surfaces[surface].tag)
@@ -698,19 +699,10 @@ function FlexRect:InitializeTooltipHook()
     if TOOLTIP_HOOKED then return end
     TOOLTIP_HOOKED = true
 
-    local function GetInformationTooltip(isGamepadMode)
-        if isGamepadMode then
-            return ZO_MapLocationTooltip_Gamepad
-        else
-            return InformationTooltip
-        end
-    end
-
     ZO_PostHook(_G, 'ZO_WorldMap_HideAllTooltipsLater', function()
         if not ownInformationTooltip then return end
 
-        local NOT_GAMEPAD_MODE = false
-        local tt = GetInformationTooltip(NOT_GAMEPAD_MODE)
+        local tt = ZO_WorldMap_GetTooltipForMode(ZO_MAP_TOOLTIP_MODE.INFORMATION)
         if not tt:IsHidden() then
             ClearTooltip(tt)
         else
