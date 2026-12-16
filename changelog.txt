@@ -1,5 +1,10 @@
 V. 9
 - WIP: PC/console integration with default tooltips
+- Full console (gamepad) support for FlexRect hover and tooltips
+- Gamepad pin magnet: nearby surfaces are panned to the cursor like vanilla map pins
+- Pin magnet now decides at vanilla's cadence and lets a closer vanilla pin win
+- FlexRects on the same control share a context with a single update loop
+- Pin magnet is opt-in per FlexRect via SetStickyPinsEnabled
 - bugfixes and optimizations
 
 V. 6-8

@@ -6,7 +6,7 @@ local class = IMP_LibSurfaceTools__class
 
 local function __surfaceProxy(compositeManager, stableId)
     local compositeControl = compositeManager.composite
-    local proxy = {}
+    local proxy = { surfaceIndex = stableId }
 
     local mt = {
         __index = function(t, methodName)

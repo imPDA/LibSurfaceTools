@@ -11,30 +11,24 @@ ZO_PostHook(_G, 'ZO_WorldMap_MouseExit', function() d('ZO_WorldMap_MouseExit') e
 --]]
 
 local function example1()
-    local function OnMouseEnter(surface)
-        surface[5], surface[6] = 64, 64
+    local function OnMouseEnter(tag, surface, flexRect)
+        flexRect:AnimateScale(surface, 1, 2, 100)
     end
 
-    local function OnMouseExit(surface)
-        surface[5], surface[6] = 32, 32
+    local function OnMouseExit(tag, surface, flexRect)
+        flexRect:AnimateScale(surface, 2, 1, 100)
     end
 
     local map = LibSurfaceTools.Tools.FlexRect(ZO_WorldMapContainer, nil, OnMouseEnter, OnMouseExit)
         :SetAnchor(TOPLEFT)
         :SetAnchor(BOTTOMRIGHT)
-        -- :SetTexture('/esoui/art/tutorial/poi_wayshrine_complete.dds', 2, 2)
         :SetTexture('/esoui/art/tutorial/poi_wayshrine_complete.dds')
-
-    local control = map.control
-
-    ZO_PostHook(_G, 'ZO_WorldMap_MouseEnter', function(_, ...) control:GetHandler('OnMouseEnter')(control) end)
-    ZO_PostHook(_G, 'ZO_WorldMap_MouseExit', function(_, ...) control:GetHandler('OnMouseExit')(control) end)
 
     -- GLOBAL_MAP = map
 
     --[[
     local function inner()
-        if #map.surfaces > 1 then return map:Clear() end
+        if next(map.surfaces) then return map:Clear() end
 
         local N = 100
 
@@ -51,7 +45,7 @@ local function example1()
     --]]
 
     local function inner()
-        if #map.surfaces > 1 then return map:Clear() end
+        if next(map.surfaces) then return map:Clear() end
 
         local N = 16
 
@@ -71,12 +65,12 @@ end
 
 
 local function example2()
-    local function OnMouseEnter(surface)
-        surface[5], surface[6] = 36, 36
+    local function OnMouseEnter(tag, surface, flexRect)
+        flexRect:AnimateScale(surface, 1, 1.5, 100)
     end
 
-    local function OnMouseExit(surface)
-        surface[5], surface[6] = 24, 24
+    local function OnMouseExit(tag, surface, flexRect)
+        flexRect:AnimateScale(surface, 1.5, 1, 100)
     end
 
     local map = LibSurfaceTools.Tools.FlexRect(ZO_WorldMapContainer, nil, OnMouseEnter, OnMouseExit)
@@ -84,13 +78,8 @@ local function example2()
         :SetAnchor(BOTTOMRIGHT)
         :SetTexture('EsoUI/Art/Miscellaneous/Gamepad/gp_bullet.dds')
 
-    local control = map.control
-
-    ZO_PostHook(_G, 'ZO_WorldMap_MouseEnter', function(_, ...) control:GetHandler('OnMouseEnter')(control) end)
-    ZO_PostHook(_G, 'ZO_WorldMap_MouseExit', function(_, ...) control:GetHandler('OnMouseExit')(control) end)
-
     local function inner()
-        if #map.surfaces > 1 then GLOBAL_MAP = nil return map:Clear() end
+        if next(map.surfaces) then GLOBAL_MAP = nil return map:Clear() end
 
         local cyroCache
         for _, cache in pairs(Harvest.Data.mapCaches) do
@@ -100,7 +89,8 @@ local function example2()
             end
         end
 
-        local zoneId = GetZoneId(GetUnitZoneIndex('player'))
+        -- TODO(eso-api-docs): remove the integer cast when GetUnitZoneIndex is typed as integer
+        local zoneId = GetZoneId(GetUnitZoneIndex('player') --[[@as integer]])
 
         for i = 1, #cyroCache.worldX do
             if cyroCache.worldX[i] and cyroCache.worldY[i] then
@@ -121,6 +111,8 @@ end
 
 local function example3()
     local map = LibSurfaceTools.Tools.FlexRect(ZO_WorldMapContainer)
+        :SetAnchor(TOPLEFT)
+        :SetAnchor(BOTTOMRIGHT)
         :SetTexture('LibSurfaceTools/media/fish.dds', 4, 1)
 
     local filters = {}
@@ -204,8 +196,9 @@ local function example3()
 end
 
 
-EVENT_MANAGER:RegisterForEvent(RANDOM_STRING, EVENT_ADD_ONS_LOADED, function()
-    EVENT_MANAGER:UnregisterForEvent(RANDOM_STRING, EVENT_ADD_ONS_LOADED)
+-- TODO(eso-api-docs): remove the integer casts when EVENT_ADD_ONS_LOADED is typed as integer
+EVENT_MANAGER:RegisterForEvent(RANDOM_STRING, EVENT_ADD_ONS_LOADED --[[@as integer]], function()
+    EVENT_MANAGER:UnregisterForEvent(RANDOM_STRING, EVENT_ADD_ONS_LOADED --[[@as integer]])
 
     LibSurfaceToolsExamples = {
         e1 = example1(),
