@@ -78,6 +78,11 @@ function SurfaceManager:RemoveSurface(stableId)
     self.vacancies[stableId] = true
 end
 
+function SurfaceManager:ClearAllSurfaces()
+    ZO_ClearTable(self.vacancies)
+    self.composite:ClearAllSurfaces()
+end
+
 -- local function _atlasIndexToAtlasXY(atlasIndex, atlasSizeX, atlasSizeY)
 --     atlasIndex = atlasIndex - 1
 --     return atlasIndex % atlasSizeX + 1, floor(atlasIndex / atlasSizeY) + 1

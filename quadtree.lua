@@ -13,7 +13,6 @@ function Quadtree:__init(capacity)
         divided = false
     }
     self.capacity = capacity
-    self.points = {}
 
     return self
 end
@@ -24,7 +23,6 @@ end
 
 function Quadtree:Insert(x, y, data)
     local pt = {x = x, y = y, data = data}
-    self.points[#self.points + 1] = pt
     self:_insertNode(self.root, pt)
 end
 
@@ -88,14 +86,31 @@ function Quadtree:_queryNode(node, xmin, ymin, xmax, ymax, result)
 end
 
 function Quadtree:Remove(id)
-    for i = #self.points, 1, -1 do
-        if self.points[i].data == id then
-            table.remove(self.points, i)
-            break
+    return self:_removeNode(self.root, id)
+end
+
+function Quadtree:RemoveAt(x, y, data)
+    return self:_removeNodeAt(self.root, x, y, data)
+end
+
+function Quadtree:_removeNodeAt(node, x, y, data)
+    if not node.divided then
+        for i = #node.points, 1, -1 do
+            if node.points[i].data == data then
+                table.remove(node.points, i)
+                return true
+            end
         end
+        return false
     end
 
-    self:_removeNode(self.root, id)
+    if _inBounds(node.nw, x, y) then return self:_removeNodeAt(node.nw, x, y, data)
+    elseif _inBounds(node.ne, x, y) then return self:_removeNodeAt(node.ne, x, y, data)
+    elseif _inBounds(node.sw, x, y) then return self:_removeNodeAt(node.sw, x, y, data)
+    elseif _inBounds(node.se, x, y) then return self:_removeNodeAt(node.se, x, y, data)
+    end
+
+    return false
 end
 
 function Quadtree:_removeNode(node, id)
@@ -117,7 +132,6 @@ end
 
 function Quadtree:Clear()
     self.root = {x = 0, y = 0, w = 1, h = 1, points = {}, divided = false}
-    self.points = {}
 end
 
 -- function Quadtree:Rebuild(pointList)

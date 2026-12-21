@@ -182,17 +182,84 @@ local function GetVanillaStickyPin()
     return vanillaPin
 end
 
-local STICKY_HOOK_INSTALLED = false
 local PIN_MANAGER = ZO_WorldMap_GetPinManager()
-local function EnsureStickyHook()
-    if STICKY_HOOK_INSTALLED then return end
-    STICKY_HOOK_INSTALLED = true
+local PAN_ZOOM = ZO_WorldMap_GetPanAndZoom()
+local MOUSEOVER_SEARCH_RADIUS_PX = 32  -- matches the old 64 px query width (Quadtree:Query uses half = size * 0.5)
+
+local MOUSEOVER_HOOK_INSTALLED = false
+local function EnsureMouseOverHook()
+    if MOUSEOVER_HOOK_INSTALLED then return end
+    MOUSEOVER_HOOK_INSTALLED = true
 
     ZO_PostHook(PIN_MANAGER, 'BuildMouseOverPinLists', function(_, cursorX, cursorY)
         for i = 1, #addon.contexts do
-            addon.contexts[i]:RefreshStickyCandidates(cursorX, cursorY)
+            local context = addon.contexts[i]
+            if context:_isWorldMapContext() then
+                context:UpdateMouseOver(cursorX, cursorY, true)
+            end
         end
     end)
+end
+
+----------------------------------------------------------------------------
+
+local function GetTooltipCreator(pinTooltipInfo)
+    if IsInGamepadPreferredMode() then
+        return pinTooltipInfo.gamepadCreator or pinTooltipInfo.creator
+    end
+    return pinTooltipInfo.creator
+end
+
+local function IsConsoleInputMode()
+    return IsConsoleUI() or IsInGamepadPreferredMode()
+end
+
+local function GetContextCursorPosition()
+    if IsConsoleInputMode() and ZO_WorldMapScroll then
+        return ZO_WorldMapScroll:GetCenter()
+    end
+    return GetUIMousePosition()
+end
+
+local tooltipIntegration = {
+    hooksInstalled = false,
+    ownedInformationTooltip = false,
+    renderedThisUpdate = false,
+    mapHiding = false,
+}
+
+local function IsTooltipFresh(tooltipControl)
+    return tooltipControl
+        and not tooltipControl:IsHidden()
+        and not (tooltipControl.animation and tooltipControl.animation:IsPlaying())
+        and tooltipControl.GetOwner and tooltipControl:GetOwner() ~= nil
+end
+
+-- Our information tooltip content is not owned by vanilla when no vanilla pin uses it,
+-- so vanilla's HideAllTooltips() skips clearing it. Mirror vanilla's ClearTooltip fade.
+local function ClearOwnedInformationTooltip()
+    if not tooltipIntegration.ownedInformationTooltip then return end
+    tooltipIntegration.ownedInformationTooltip = false
+
+    if IsInGamepadPreferredMode() then return end
+
+    local informationTooltip = ZO_WorldMap_GetTooltipForMode(ZO_MAP_TOOLTIP_MODE.INFORMATION)
+    if informationTooltip then
+        ClearTooltip(informationTooltip)
+    end
+end
+
+-- Hover changes are reported through vanilla's dirty flag so the next vanilla mouseover pass
+-- rebuilds vanilla pins and custom pins together.
+local function MarkTooltipDirty()
+    if tooltipIntegration.mapHiding then return end
+    if not WORLD_MAP_MANAGER then return end
+
+    if WORLD_MAP_MANAGER.MarkPinTooltipDirty then
+        WORLD_MAP_MANAGER:MarkPinTooltipDirty()
+    else
+        WORLD_MAP_MANAGER.pinTooltipIsDirty = true
+    end
 end
 
 ----------------------------------------------------------------------------
@@ -216,10 +283,23 @@ function SurfaceContext:__init(control)
     self.shownCount = 0
     self.updateLoopStarted = false
     self.updateNamespace = EVENT_NAMESPACE..'SurfaceContext'..self.id
+
+    self.W, self.H = control:GetDimensions()
+    self.quadtree = Quadtree()
+
+    self.hovered = {}  -- surface -> flexRect, shared across all FlexRects in the context
+    self.nextHovered = {}
+    self.tooltipDirty = false
+    self.maxSurfaceHalfExtent = 0
+
+    ZO_PostHookHandler(control, 'OnRectChanged', function()
+        self:OnParentRectChanged()
+    end)
 end
 
 function SurfaceContext:AddFlexRect(flexRect)
     self.flexRects[flexRect] = true
+    EnsureMouseOverHook()
 end
 
 function SurfaceContext:SetFlexRectShown(flexRect, shown)
@@ -231,6 +311,7 @@ function SurfaceContext:SetFlexRectShown(flexRect, shown)
         self.shownCount = self.shownCount + 1
     elseif wasShown then
         self.shownCount = self.shownCount - 1
+        self:ClearHoverForRect(flexRect, true)
     end
 
     if self.shownCount > 0 then
@@ -244,8 +325,6 @@ function SurfaceContext:_startUpdateLoop()
     if self.updateLoopStarted then return end
     self.updateLoopStarted = true
 
-    EnsureStickyHook()  -- TODO: not the best, refactor
-
     EVENT_MANAGER:RegisterForUpdate(self.updateNamespace, 0, function()
         self:_onUpdate()
     end)
@@ -256,21 +335,335 @@ function SurfaceContext:_stopUpdateLoop()
     self.updateLoopStarted = false
 
     EVENT_MANAGER:UnregisterForUpdate(self.updateNamespace)
+    self:ClearHover(false)
     -- Mirrors GamepadMap:StopMotion(), which clears the sticky pin
     self:ClearStickyPin()
 end
 
 function SurfaceContext:_onUpdate()
+    local cursorX, cursorY = GetContextCursorPosition()
+    local tooltipChanged = self:UpdateMouseOver(cursorX, cursorY, false)
+
+    if self:_isWorldMapContext() then
+        self:_updateStickyPin()
+
+        -- Mirror vanilla pin controls' OnMouseEnter/OnMouseExit, which call
+        -- UpdateMouseoverTooltips() immediately. Sticky winner selection stays on vanilla cadence.
+        if tooltipChanged and not tooltipIntegration.mapHiding
+            and ZO_WorldMap_IsWorldMapShowing() and WORLD_MAP_MANAGER then
+            WORLD_MAP_MANAGER:UpdateMouseoverTooltips()
+        end
+    end
+end
+
+function SurfaceContext:RefreshParentSize()
+    local W, H = self.control:GetDimensions()
+    if W == self.W and H == self.H then return end
+    self:SetParentSize(W, H)
+end
+
+function SurfaceContext:OnParentRectChanged()
+    self:RefreshParentSize()
+end
+
+function SurfaceContext:SetParentSize(W, H)
+    if W == self.W and H == self.H then return end
+    self.W, self.H = W, H
+
     for flexRect in pairs(self.flexRects) do
-        if flexRect._isShownInContext then
-            flexRect:_onUpdate()
+        flexRect:OnParentSizeChanged(W, H)
+    end
+end
+
+function SurfaceContext:AddSurfaceToQuadtree(surfaceData)
+    self.quadtree:Insert(surfaceData[1], surfaceData[2], surfaceData)
+
+    local halfWidth, halfHeight = surfaceData[5] / 1.75, surfaceData[6] / 1.75
+    local halfExtent = zo_max(halfWidth, halfHeight)
+    if halfExtent > self.maxSurfaceHalfExtent then
+        self.maxSurfaceHalfExtent = halfExtent
+    end
+end
+
+function SurfaceContext:RemoveSurfaceFromQuadtree(surfaceData)
+    self.quadtree:RemoveAt(surfaceData[1], surfaceData[2], surfaceData)
+end
+
+function SurfaceContext:_getStickyThresholdPx()
+    -- ZO_WorldMapStickyPin:UpdateThresholdDistance, driven by the normalized zoom
+    local normalizedZoom = PAN_ZOOM:GetCurrentNormalizedZoom()
+    return zo_lerp(STICKY_DISTANCE_UNITS.MIN, STICKY_DISTANCE_UNITS.MAX, normalizedZoom)
+end
+
+function SurfaceContext:UpdateMouseOver(cursorX, cursorY, applyStickyWinner)
+    if self:_isWorldMapContext()
+        and (tooltipIntegration.mapHiding or not ZO_WorldMap_IsWorldMapShowing()) then
+        return
+    end
+    if self.shownCount == 0 then return end
+
+    self:RefreshParentSize()
+
+    local W, H = self.W, self.H
+    if W <= 0 or H <= 0 then return end
+
+    local stickyEligible = self:_isWorldMapContext()
+        and IsInGamepadPreferredMode()
+        and self:HasStickyPinsEnabled()
+
+    local stickyThresholdSq
+    local queryRadiusPx = zo_max(MOUSEOVER_SEARCH_RADIUS_PX, self.maxSurfaceHalfExtent)
+    if stickyEligible then
+        local stickyThresholdPx = self:_getStickyThresholdPx()
+        stickyThresholdSq = stickyThresholdPx * stickyThresholdPx
+        if stickyThresholdPx > queryRadiusPx then
+            queryRadiusPx = stickyThresholdPx
         end
     end
 
-    self:_updateStickyPin()
+    local parent = self.control
+    local mr_x = cursorX - parent:GetLeft()
+    local mr_y = cursorY - parent:GetTop()
+    local querySize = 2 * queryRadiusPx / zo_min(W, H)
+    local results = self.quadtree:Query(mr_x / W, mr_y / H, querySize)
+
+    local nextHovered = self.nextHovered
+    ZO_ClearTable(nextHovered)
+
+    local nearestRect, nearestSurface, nearestDistanceSq
+
+    for i = 1, #results do
+        local surfaceData = results[i].data
+        local flexRect = surfaceData.flexRect
+        if flexRect._isShownInContext then
+            local hoverable = flexRect._onMouseEnter or flexRect.pinTooltipInfo
+            local stickyCandidate = stickyEligible and flexRect.stickyPinsEnabled
+            if hoverable or stickyCandidate then
+                local surface = surfaceData.surface
+                if not flexRect.composite:IsSurfaceHidden(surface.surfaceIndex) then
+                    local centerX = surfaceData[1] * W + surfaceData[3]
+                    local centerY = surfaceData[2] * H + surfaceData[4]
+                    local dx, dy = mr_x - centerX, mr_y - centerY
+
+                    if hoverable then
+                        local halfSurfaceWidth = surfaceData[5] / 1.75  -- arbitrary selected 1.75
+                        local halfSurfaceHeight = surfaceData[6] / 1.75
+                        if dx > -halfSurfaceWidth and dx < halfSurfaceWidth
+                            and dy > -halfSurfaceHeight and dy < halfSurfaceHeight then
+                            nextHovered[surface] = flexRect
+                        end
+                    end
+
+                    if stickyCandidate then
+                        local distanceSq = dx * dx + dy * dy
+                        if distanceSq < stickyThresholdSq
+                            and (not nearestDistanceSq or distanceSq < nearestDistanceSq) then
+                            nearestRect, nearestSurface, nearestDistanceSq = flexRect, surface, distanceSq
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local previousHovered = self.hovered
+    self.hovered = nextHovered
+    self.nextHovered = previousHovered
+
+    local tooltipChanged = false
+
+    for surface, flexRect in pairs(previousHovered) do
+        if not nextHovered[surface] then
+            local surfaceData = flexRect.surfaces[surface]
+            if surfaceData then
+                if flexRect._onMouseExit then
+                    flexRect._onMouseExit(surfaceData.tag, surface, flexRect)
+                end
+                flexRect:_updateSurface(surface)
+            end
+            if flexRect.pinTooltipInfo or flexRect._seenTooltipInfo then
+                tooltipChanged = true
+            end
+        end
+    end
+
+    for surface, flexRect in pairs(nextHovered) do
+        if not previousHovered[surface] then
+            local surfaceData = flexRect.surfaces[surface]
+            if surfaceData then
+                if flexRect._onMouseEnter then
+                    flexRect._onMouseEnter(surfaceData.tag, surface, flexRect)
+                end
+                flexRect:_updateSurface(surface)
+            end
+            if flexRect.pinTooltipInfo then
+                tooltipChanged = true
+            end
+        end
+    end
+
+    -- Also catch pinTooltipInfo being assigned/replaced directly while hovered
+    for surface, flexRect in pairs(nextHovered) do
+        local currentInfo = flexRect.pinTooltipInfo
+        local seenInfo = flexRect._seenTooltipInfo
+        if seenInfo ~= currentInfo then
+            flexRect._seenTooltipInfo = currentInfo
+            if seenInfo or currentInfo then
+                tooltipChanged = true
+            end
+        end
+    end
+
+    if self.tooltipDirty then
+        self.tooltipDirty = false
+        tooltipChanged = true
+    end
+
+    if tooltipChanged then
+        MarkTooltipDirty()
+    end
+
+    if applyStickyWinner and self:_isWorldMapContext() then
+        if stickyEligible then
+            -- Vanilla only considers pins while its sticky pin is enabled, which requires the map
+            -- to be idle. Mirroring that keeps us from stealing an in-flight vanilla pan.
+            local stickyEnabled = PAN_ZOOM:ReachedTargetOffset()
+                and not (WORLD_MAP_MANAGER and WORLD_MAP_MANAGER:IsAutoNavigating())
+            if not stickyEnabled then
+                nearestRect, nearestSurface, nearestDistanceSq = nil, nil, nil
+            else
+                -- Let the game keep a vanilla pin that is at least as close to the reticle
+                local vanillaPin = GetVanillaStickyPin()
+                if nearestRect and vanillaPin then
+                    local vanillaDistanceSq = vanillaPin:DistanceToSq(cursorX, cursorY)
+                    if vanillaDistanceSq <= nearestDistanceSq then
+                        nearestRect, nearestSurface, nearestDistanceSq = nil, nil, nil
+                    end
+                end
+            end
+        end
+
+        self.stickyWinnerRect = nearestRect
+        self.stickyWinnerSurface = nearestSurface
+        self.stickyWinnerDistanceSq = nearestDistanceSq
+    end
+
+    return tooltipChanged
 end
 
-local PAN_ZOOM = ZO_WorldMap_GetPanAndZoom()
+function SurfaceContext:ClearHover(syncTooltips)
+    local hadTooltip = false
+    local hovered = self.hovered
+    for surface, flexRect in pairs(hovered) do
+        hovered[surface] = nil
+        local surfaceData = flexRect.surfaces[surface]
+        if flexRect._onMouseExit then
+            flexRect._onMouseExit(surfaceData and surfaceData.tag, surface, flexRect)
+        end
+        if flexRect.pinTooltipInfo or flexRect._seenTooltipInfo then
+            hadTooltip = true
+        end
+    end
+    ZO_ClearTable(self.nextHovered)
+
+    if syncTooltips and hadTooltip then
+        MarkTooltipDirty()
+    end
+end
+
+function SurfaceContext:ClearHoverForRect(flexRect, syncTooltips)
+    local hadTooltip = false
+    local hovered = self.hovered
+    for surface, hoveredRect in pairs(hovered) do
+        if hoveredRect == flexRect then
+            hovered[surface] = nil
+            local surfaceData = flexRect.surfaces[surface]
+            if flexRect._onMouseExit then
+                flexRect._onMouseExit(surfaceData and surfaceData.tag, surface, flexRect)
+            end
+            if flexRect.pinTooltipInfo or flexRect._seenTooltipInfo then
+                hadTooltip = true
+            end
+        end
+    end
+
+    if syncTooltips and hadTooltip then
+        MarkTooltipDirty()
+    end
+end
+
+function SurfaceContext:RemoveSurfaceHover(flexRect, surface, syncTooltips)
+    if self.hovered[surface] ~= flexRect then return end
+
+    self.hovered[surface] = nil
+    local surfaceData = flexRect.surfaces[surface]
+    if flexRect._onMouseExit then
+        flexRect._onMouseExit(surfaceData and surfaceData.tag, surface, flexRect)
+    end
+
+    if syncTooltips and (flexRect.pinTooltipInfo or flexRect._seenTooltipInfo) then
+        MarkTooltipDirty()
+    end
+end
+
+function SurfaceContext:HasHoveredSurface(flexRect)
+    for _, hoveredRect in pairs(self.hovered) do
+        if hoveredRect == flexRect then return true end
+    end
+    return false
+end
+
+function SurfaceContext:OnFlexRectTooltipChanged(flexRect)
+    if self:HasHoveredSurface(flexRect) then
+        self.tooltipDirty = true
+    end
+end
+
+function SurfaceContext:AppendHoveredTooltipEntries(surfacesByMode)
+    for surface, flexRect in pairs(self.hovered) do
+        local info = flexRect.pinTooltipInfo
+        if info and info.tooltip and info.creator then
+            local surfaceData = flexRect.surfaces[surface]
+            if surfaceData then
+                local tag = surfaceData.tag
+                local layout = true
+                if info.hasTooltip then
+                    layout = info.hasTooltip(tag)
+                end
+                if layout then
+                    local entries = surfacesByMode[info.tooltip]
+                    if not entries then
+                        entries = {}
+                        surfacesByMode[info.tooltip] = entries
+                    end
+                    entries[#entries + 1] = { flexRect = flexRect, info = info, tag = tag }
+                end
+            end
+        end
+    end
+end
+
+function SurfaceContext:AppendHoveredGamepadTooltipEntries(entries)
+    for surface, flexRect in pairs(self.hovered) do
+        local info = flexRect.pinTooltipInfo
+        if info then
+            local creator = GetTooltipCreator(info)
+            if creator then
+                local surfaceData = flexRect.surfaces[surface]
+                if surfaceData then
+                    local tag = surfaceData.tag
+                    local layout = true
+                    if info.hasTooltip then
+                        layout = info.hasTooltip(tag)
+                    end
+                    if layout then
+                        entries[#entries + 1] = { creator = creator, tag = tag }
+                    end
+                end
+            end
+        end
+    end
+end
 
 -- TODO: leave for now, but in general, sticky pins can be used in all contexts
 function SurfaceContext:_isWorldMapContext()
@@ -298,64 +691,16 @@ function SurfaceContext:ClearStickyPin()
     self.stickyMovingRect = nil
 end
 
-function SurfaceContext:_clearStickyWinner()
-    self.stickyWinnerRect = nil
-    self.stickyWinnerSurface = nil
-    self.stickyWinnerDistanceSq = nil
-end
-
 function SurfaceContext:InvalidateSticky(flexRect)
     if self.stickyWinnerRect == flexRect or self.stickyMovingRect == flexRect then
         self:ClearStickyPin()
     end
 end
 
--- Runs right after vanilla selected its sticky pin, for the same cursor position.
--- Picks a single winner across this context: the nearest surface, or vanilla's pin.
-function SurfaceContext:RefreshStickyCandidates(cursorX, cursorY)
-    if not self:_isWorldMapContext() then return end
-
-    -- Vanilla only considers pins while its sticky pin is enabled, which requires the map to be
-    -- idle. Mirroring that keeps us from stealing an in-flight vanilla pan (its sticky is nil then).
-    local stickyEnabled = PAN_ZOOM:ReachedTargetOffset()
-        and not (WORLD_MAP_MANAGER and WORLD_MAP_MANAGER:IsAutoNavigating())
-    if not stickyEnabled then
-        for flexRect in pairs(self.flexRects) do
-            flexRect.stickySurface = nil
-            flexRect.stickyDistanceSq = nil
-        end
-        self:_clearStickyWinner()
-        return
+function SurfaceContext:InvalidateStickySurface(surface)
+    if self.stickyWinnerSurface == surface then
+        self:ClearStickyPin()
     end
-
-    local nearestRect, nearestSurface, nearestDistanceSq
-    for flexRect in pairs(self.flexRects) do
-        if flexRect._isShownInContext and flexRect.stickyPinsEnabled then
-            local surface, distanceSq = flexRect:_findStickySurface(cursorX, cursorY)
-            flexRect.stickySurface = surface
-            flexRect.stickyDistanceSq = distanceSq
-
-            if distanceSq and (not nearestDistanceSq or distanceSq < nearestDistanceSq) then
-                nearestRect, nearestSurface, nearestDistanceSq = flexRect, surface, distanceSq
-            end
-        else
-            flexRect.stickySurface = nil
-            flexRect.stickyDistanceSq = nil
-        end
-    end
-
-    -- Let the game keep a vanilla pin that is at least as close to the reticle
-    local vanillaPin = GetVanillaStickyPin()
-    if nearestRect and vanillaPin then
-        local vanillaDistanceSq = vanillaPin:DistanceToSq(cursorX, cursorY)
-        if vanillaDistanceSq <= nearestDistanceSq then
-            nearestRect, nearestSurface, nearestDistanceSq = nil, nil, nil
-        end
-    end
-
-    self.stickyWinnerRect = nearestRect
-    self.stickyWinnerSurface = nearestSurface
-    self.stickyWinnerDistanceSq = nearestDistanceSq
 end
 
 -- Mirrors ZO_WorldMapStickyPin:MoveToStickyPin -> mover:PanToPin(pin, useCurrentZoom)
@@ -382,6 +727,11 @@ end
 function SurfaceContext:_updateStickyPin()
     if not self:_isWorldMapContext() then return end
     if not IsInGamepadPreferredMode() then return end
+
+    if tooltipIntegration.mapHiding then
+        self:ClearStickyPin()
+        return
+    end
 
     if not self:HasStickyPinsEnabled() then
         self:ClearStickyPin()
@@ -422,13 +772,214 @@ local function GetContext(control)
     return context
 end
 
+local function LayoutKeyboardTooltips()
+    local surfacesByMode = {}
+    for i = 1, #addon.contexts do
+        addon.contexts[i]:AppendHoveredTooltipEntries(surfacesByMode)
+    end
+
+    if next(surfacesByMode) == nil then
+        tooltipIntegration.ownedInformationTooltip = false
+        return
+    end
+
+    local informationMode = ZO_MAP_TOOLTIP_MODE.INFORMATION
+    local informationEntries = surfacesByMode[informationMode]
+    local informationTooltip = ZO_WorldMap_GetTooltipForMode(informationMode)
+    local infoWasFresh = IsTooltipFresh(informationTooltip)
+
+    for mode, entries in pairs(surfacesByMode) do
+        local tooltipControl = ZO_WorldMap_GetTooltipForMode(mode)
+        if tooltipControl then
+            if mode == informationMode then
+                if not infoWasFresh then
+                    InitializeTooltip(tooltipControl, entries[1].flexRect.composite)
+                    tooltipIntegration.ownedInformationTooltip = true
+                else
+                    tooltipIntegration.ownedInformationTooltip = false
+                end
+            elseif not IsTooltipFresh(tooltipControl) then
+                if mode == ZO_MAP_TOOLTIP_MODE.KEEP then
+                    tooltipControl:SetHidden(false)
+                    if tooltipControl.animation then tooltipControl.animation:Stop() end
+                    tooltipControl:SetAlpha(1)
+                else
+                    InitializeTooltip(tooltipControl, entries[1].flexRect.composite)
+                end
+            end
+        end
+    end
+
+    if informationEntries and informationTooltip then
+        if infoWasFresh then
+            informationTooltip:AddVerticalPadding(5)   -- separator between vanilla and ours
+        end
+        for i = 1, #informationEntries do
+            local entry = informationEntries[i]
+            entry.info.creator(entry.tag)
+            informationTooltip:AddVerticalPadding(5)
+        end
+        informationTooltip:AddVerticalPadding(-5)
+    else
+        tooltipIntegration.ownedInformationTooltip = false
+    end
+
+    for mode, entries in pairs(surfacesByMode) do
+        if mode ~= informationMode then
+            for i = 1, #entries do
+                local entry = entries[i]
+                entry.info.creator(entry.tag)
+            end
+        end
+    end
+
+    tooltipIntegration.renderedThisUpdate = true
+end
+
+local function LayoutGamepadTooltips(resetScroll)
+    local entries = {}
+    for i = 1, #addon.contexts do
+        addon.contexts[i]:AppendHoveredGamepadTooltipEntries(entries)
+    end
+
+    tooltipIntegration.ownedInformationTooltip = false
+
+    -- While the map info panel is open vanilla suppresses the world map tooltip.
+    -- Don't append lines that would otherwise show stale content once it closes.
+    if #entries == 0 or ZO_WorldMap_IsWorldMapInfoShowing() or ZO_WorldMap_IsKeepInfoShowing() then
+        return
+    end
+
+    -- If the tooltip is already visible vanilla has fired the show callback this frame.
+    local SUPPRESS_CALLBACK = not not ZO_WorldMap_IsTooltipShowing()
+    local tooltip = ZO_WorldMap_ShowGamepadTooltip(resetScroll, SUPPRESS_CALLBACK)
+    if not tooltip then return end
+
+    for i = 1, #entries do
+        local entry = entries[i]
+        entry.creator(entry.tag, tooltip)
+    end
+
+    tooltipIntegration.renderedThisUpdate = true
+end
+
+local function LayoutTooltips(resetScroll)
+    tooltipIntegration.renderedThisUpdate = false
+    if IsInGamepadPreferredMode() then
+        LayoutGamepadTooltips(resetScroll)
+    else
+        LayoutKeyboardTooltips()
+    end
+end
+
+local function AnchorWorldMapTooltips()
+    local prevControl = nil
+    local placeAbove = GuiMouse:GetTop() > (GuiRoot:GetHeight() / 2)
+    local placeLeft  = GuiMouse:GetLeft() > (GuiRoot:GetWidth() / 2)
+    for _, mode in ipairs(ZO_WORLD_MAP_TOOLTIP_ORDER) do
+        local tooltipControl = ZO_WorldMap_GetTooltipForMode(mode)
+        if tooltipControl and not tooltipControl:IsHidden() then
+            tooltipControl:ClearAnchors()
+            if prevControl then
+                if placeLeft then
+                    if placeAbove then
+                        tooltipControl:SetAnchor(BOTTOMRIGHT, prevControl, TOPRIGHT, 0, -5)
+                    else
+                        tooltipControl:SetAnchor(TOPRIGHT, prevControl, BOTTOMRIGHT, 0, 5)
+                    end
+                else
+                    if placeAbove then
+                        tooltipControl:SetAnchor(BOTTOMLEFT, prevControl, TOPLEFT, 0, -5)
+                    else
+                        tooltipControl:SetAnchor(TOPLEFT, prevControl, BOTTOMLEFT, 0, 5)
+                    end
+                end
+            else
+                if placeLeft then
+                    tooltipControl:SetAnchor(RIGHT, GuiMouse, LEFT, -32, 0)
+                else
+                    tooltipControl:SetAnchor(LEFT, GuiMouse, RIGHT, 32, 0)
+                end
+            end
+            prevControl = tooltipControl
+        end
+    end
+end
+
+local function ClearAllContextHover(syncTooltips)
+    for i = 1, #addon.contexts do
+        addon.contexts[i]:ClearHover(syncTooltips)
+    end
+end
+
+local function RefreshTooltipsAfterMapChange()
+    ClearAllContextHover(false)
+    if ZO_WorldMap_IsWorldMapShowing() then
+        MarkTooltipDirty()
+    else
+        ClearOwnedInformationTooltip()
+    end
+end
+
+local function EnsureTooltipHooks()
+    if tooltipIntegration.hooksInstalled then return end
+    tooltipIntegration.hooksInstalled = true
+
+    ZO_PostHook(WORLD_MAP_MANAGER, 'UpdatePinTooltips', function(_, resetScroll)
+        LayoutTooltips(resetScroll)
+    end)
+
+    ZO_PostHook(WORLD_MAP_MANAGER, 'UpdateMouseoverTooltips', function()
+        if tooltipIntegration.renderedThisUpdate and not IsInGamepadPreferredMode() then
+            AnchorWorldMapTooltips()
+        end
+        tooltipIntegration.renderedThisUpdate = false
+    end)
+
+    ZO_PostHook(_G, 'ZO_WorldMap_HideAllTooltips', function()
+        ClearOwnedInformationTooltip()
+    end)
+
+    ZO_PostHook(_G, 'ZO_WorldMap_HideAllTooltipsLater', function()
+        if IsInGamepadPreferredMode() then
+            -- Hiding is deferred on gamepad and the tooltip is cleared and rebuilt
+            -- by vanilla on the next update, so only release our ownership marker.
+            tooltipIntegration.ownedInformationTooltip = false
+            return
+        end
+        ClearOwnedInformationTooltip()
+    end)
+
+    if WORLD_MAP_MANAGER.RegisterCallback then
+        WORLD_MAP_MANAGER:RegisterCallback("Hiding", function()
+            -- Vanilla has already called HideAllTooltips() and ResetMouseOverPins() here.
+            -- Just release our state and clear content vanilla doesn't own.
+            tooltipIntegration.mapHiding = true
+            ClearAllContextHover(false)
+            ClearOwnedInformationTooltip()
+            tooltipIntegration.renderedThisUpdate = false
+        end)
+
+        WORLD_MAP_MANAGER:RegisterCallback("Showing", function()
+            tooltipIntegration.mapHiding = false
+            ClearAllContextHover(false)
+        end)
+    end
+
+    CALLBACK_MANAGER:RegisterCallback("OnWorldMapChanged", function()
+        RefreshTooltipsAfterMapChange()
+    end)
+end
+
 -- ----------------------------------------------------------------------------
+
+local _nextFlexRectId = _monotoneCounter()
 
 local FlexRect = class()
 
 function FlexRect:__init(parent, name, onMouseEnter, onMouseExit)
     -- parent = parent or addon.control
-    name = name or ('$(parent)FlexRect'..parent:GetNumChildren())
+    name = name or ('$(parent)FlexRect'.._nextFlexRectId())
     local EN = EVENT_NAMESPACE..name
     self._eventNamespace = EN
 
@@ -437,8 +988,6 @@ function FlexRect:__init(parent, name, onMouseEnter, onMouseExit)
 
     control:ClearAllSurfaces()
     control:SetPixelRoundingEnabled(false)
-    self.W, self.H = parent:GetDimensions()
-    control:SetHandler('OnUpdate', function() self:_onParentUpdate() end)
     control:SetAnchor(TOPLEFT, parent)
     -- control:SetAnchorFill(parent)
 
@@ -446,60 +995,65 @@ function FlexRect:__init(parent, name, onMouseEnter, onMouseExit)
     self.parent = parent
 
     self.surfaceManager = SurfaceManager(control)
-    self.surfaces = setmetatable({}, {__mode='k'})
+    -- self.surfaces = setmetatable({}, {__mode='k'})
+    self.surfaces = {}
 
-    if onMouseEnter then
-        -- df('Mouse over enabled')
-        self._onMouseEnter = onMouseEnter
-        self._onMouseExit = onMouseExit
-        self.mouseOver = {}
-        self._filteredHash = {}
-        self.quadtree = Quadtree()
+    self._onMouseEnter = onMouseEnter
+    self._onMouseExit = onMouseExit
+    self._seenTooltipInfo = nil
+    self.pinTooltipInfo = nil
+    self._dirtyPlacement = false
 
-        -- self.hash = {}  -- setmetatable({}, {__mode='k'})
+    -- FlexRects sharing a parent share its context and update loop
+    self.context = GetContext(parent)
+    self.W, self.H = self.context.W, self.context.H
+    self.context:AddFlexRect(self)
 
-        -- FlexRects sharing a parent share its context and update loop
-        self.context = GetContext(parent)
-        self.context:AddFlexRect(self)
-
-        self.stickySurface = nil
-        self.stickyDistanceSq = nil
-
-        local function setShown(shown)
-            self.context:SetFlexRectShown(self, shown)
-
-            if not shown then
-                self:_clearMouseOver()
-                self:_invalidateStickySurfaces()
+    local function setShown(shown)
+        if shown then
+            self.context:RefreshParentSize()
+            if self.W ~= self.context.W or self.H ~= self.context.H then
+                self.W, self.H = self.context.W, self.context.H
+                self._dirtyPlacement = true
+            end
+            if self._dirtyPlacement then
+                self._dirtyPlacement = false
+                self:_placeAllSurfaces()
             end
         end
 
-        setShown(not self.composite:IsHidden())
+        self.context:SetFlexRectShown(self, shown)
 
-        control:SetHandler('OnEffectivelyShown', function() setShown(true) end)
-        control:SetHandler('OnEffectivelyHidden', function() setShown(false) end)
-
-        local isConsole = nil
-        local function switchInputMethod(toConsole)
-            -- df('toConsole: %s, isConsole: %s', tostring(toConsole), tostring(isConsole))
-            if toConsole == isConsole then return end
-            isConsole = toConsole
-            self._isConsoleInput = toConsole
-
-            if toConsole then
-                self:_switchToConsoleInput()
-            else
-                self:_switchToMouseInput()
-            end
+        if not shown then
+            self:_invalidateStickySurfaces()
         end
-
-        switchInputMethod(IsConsoleUI() or IsInGamepadPreferredMode())
-
-        -- TODO(eso-api-docs): remove the integer cast when EVENT_GAMEPAD_PREFERRED_MODE_CHANGED is typed as integer
-        EVENT_MANAGER:RegisterForEvent(EN, EVENT_GAMEPAD_PREFERRED_MODE_CHANGED --[[@as integer]], function(_, inGamepadPreferredMode)
-            switchInputMethod(IsConsoleUI() or inGamepadPreferredMode)
-        end)
     end
+
+    setShown(not self.composite:IsHidden())
+
+    control:SetHandler('OnEffectivelyShown', function() setShown(true) end)
+    control:SetHandler('OnEffectivelyHidden', function() setShown(false) end)
+
+    local isConsole = nil
+    local function switchInputMethod(toConsole)
+        -- df('toConsole: %s, isConsole: %s', tostring(toConsole), tostring(isConsole))
+        if toConsole == isConsole then return end
+        isConsole = toConsole
+        self._isConsoleInput = toConsole
+
+        if toConsole then
+            self:_switchToConsoleInput()
+        else
+            self:_switchToMouseInput()
+        end
+    end
+
+    switchInputMethod(IsConsoleUI() or IsInGamepadPreferredMode())
+
+    -- TODO(eso-api-docs): remove the integer cast when EVENT_GAMEPAD_PREFERRED_MODE_CHANGED is typed as integer
+    EVENT_MANAGER:RegisterForEvent(EN, EVENT_GAMEPAD_PREFERRED_MODE_CHANGED --[[@as integer]], function(_, inGamepadPreferredMode)
+        switchInputMethod(IsConsoleUI() or inGamepadPreferredMode)
+    end)
 
     self.animations = {}
     self.stickyPinsEnabled = false
@@ -507,12 +1061,17 @@ function FlexRect:__init(parent, name, onMouseEnter, onMouseExit)
     return self
 end
 
+function FlexRect:SetOnMouseEnter(cb)
+    self._onMouseEnter = cb
+end
+
+function FlexRect:SetOnMouseExit(cb)
+    self._onMouseExit = cb
+end
+
 function FlexRect:_switchToMouseInput()
     self:_clearInputMethod()
-    local control = self.composite
-
-    self._getCursorPosition = self._getCursorPositionMouse
-    control:SetMouseEnabled(true)
+    self.composite:SetMouseEnabled(true)
 
     --[[
     control:SetHandler('OnMouseEnter', self._registerMouseOverUpdateLoop)
@@ -527,10 +1086,7 @@ end
 
 function FlexRect:_switchToConsoleInput()
     self:_clearInputMethod()
-    local control = self.composite
-
-    self._getCursorPosition = self._getCursorPositionController
-    control:SetMouseEnabled(false)
+    self.composite:SetMouseEnabled(false)
 
     --[[
     control:SetHandler('OnEffectivelyShown', self._registerMouseOverUpdateLoop)
@@ -542,15 +1098,10 @@ function FlexRect:_switchToConsoleInput()
 end
 
 function FlexRect:_clearInputMethod()
-    self:_clearMouseOver()
+    if self.context then
+        self.context:ClearHoverForRect(self, true)
+    end
     self:_invalidateStickySurfaces()
-
-    local control = self.composite
-
-    -- control:SetHandler('OnMouseEnter', nil)
-    -- control:SetHandler('OnMouseExit', nil)
-    -- control:SetHandler('OnEffectivelyShown', nil)
-    -- control:SetHandler('OnEffectivelyHidden', nil)
 end
 
 --[[
@@ -563,14 +1114,8 @@ end
 --]]
 
 function FlexRect:_clearMouseOver()
-    if not self._onMouseEnter then return end
-
-    for surface in pairs(self.mouseOver) do
-        local surfaces = self.surfaces
-        local surfaceData = surfaces[surface]
-        local tag = surfaceData.tag
-        self._onMouseExit(tag, surface, self)
-        self.mouseOver[surface] = nil
+    if self.context then
+        self.context:ClearHoverForRect(self, true)
     end
 end
 
@@ -589,6 +1134,10 @@ function FlexRect:SetTexture(fileName, atlasSizeX, atlasSizeY)
         self.atlas = true
         self.atlasSizeX = atlasSizeX
         self.atlasSizeY = atlasSizeY
+    else
+        self.atlas = nil
+        self.atlasSizeX = nil
+        self.atlasSizeY = nil
     end
 
     return self
@@ -638,13 +1187,18 @@ function FlexRect:Add(n_x, n_y, offsetX, offsetY, w, h, atlasIndex, tag, zoom)
     self:_place(surface, n_x, n_y, offsetX, offsetY, w, h)
 
     -- not very safe, but it should work OK until someone used it inproperly
-    local surfaceData = {n_x, n_y, offsetX, offsetY, w, h, atlasIndex, 1, tag = tag}  -- added current scale
+    local surfaceData = {
+        n_x, n_y, offsetX, offsetY, w, h, atlasIndex, 1,
+        tag = tag,
+        surface = surface,
+        flexRect = self,
+    }  -- added current scale
     self.surfaces[surface] = surfaceData
 
-    if self.quadtree then
-        self.quadtree:Insert(n_x, n_y, surface)
-        -- self.hash[surfaceData] = surface
-    end
+    -- TODO: quadtree stores the base normalized position (n_x, n_y) and ignores offsetX/offsetY.
+    -- Non-zero pixel offsets can fall outside the broad-phase query; insert the actual center
+    -- or include the offset in the query radius if offsets are kept.
+    self.context:AddSurfaceToQuadtree(surfaceData)
 
     return surface
 end
@@ -672,53 +1226,21 @@ function FlexRect:_place(surface, n_x, n_y, offsetX, offsetY, w, h, scale)
     surface:SetInsets(iL, iR, iT, iB)
 end
 
-function FlexRect:_onParentUpdate()
-    if not self:_isParentSizeChanged() then return end
-
+function FlexRect:_placeAllSurfaces()
     for surface, s in pairs(self.surfaces) do
-        -- TODO: (..., unpack(s)) vs (..., s[1], s[2], ...)
         self:_place(surface, s[1], s[2], s[3], s[4], s[5], s[6], s[8])
     end
 end
 
---[[
-local measurements = {}
-local s, f
-local N = 100
-local original = FlexRect._onParentUpdate
-function FlexRect:_onParentUpdate()
-    -- size was not changed = do notmeter
-    if self.W == self.parent:GetWidth() then return end
-
-    s = GetGameTimeSeconds()
-    original(self)
-    f = GetGameTimeSeconds()
-
-    measurements[#measurements+1] = f - s
-    if #measurements >= N then
-        local total = 0
-        local max = 0
-        for i = 1, #measurements do
-            local m = measurements[i]  -- single measurement
-            total = total + m
-            if m > max then
-                max = m
-            end
-        end
-        df('Update time: %.3fms, max: %.3fms', total / #measurements * 1000, max * 1000)
-        ZO_ClearNumericallyIndexedTable(measurements)
-    end
-end
---]]
-
-function FlexRect:_isParentSizeChanged()
-    local parent = self.parent
-
-    local W, H = parent:GetDimensions()
-    if self.W == W and self.H == H then return end
-
+function FlexRect:OnParentSizeChanged(W, H)
     self.W, self.H = W, H
-    return true
+
+    if self._isShownInContext then
+        self._dirtyPlacement = false
+        self:_placeAllSurfaces()
+    else
+        self._dirtyPlacement = true
+    end
 end
 
 function FlexRect:_updateSurface(surface)
@@ -729,10 +1251,10 @@ end
 function FlexRect:RemoveSurface(surface)
     self:_invalidateStickySurface(surface)
 
-    if self.quadtree then
-        self._onMouseExit(self.surfaces[surface].tag, surface, self)
-        self.mouseOver[surface] = nil
-        self.quadtree:Remove(surface)
+    local surfaceData = self.surfaces[surface]
+    if surfaceData and self.context then
+        self.context:RemoveSurfaceHover(self, surface, true)
+        self.context:RemoveSurfaceFromQuadtree(surfaceData)
     end
 
     self.surfaces[surface] = nil
@@ -802,375 +1324,53 @@ function FlexRect:RemoveSurfacesOfKind(atlasIndex)
 end
 
 function FlexRect:Clear()
-    self.composite:ClearAllSurfaces()
-
-    self:_clearMouseOver()
+    if self.context then
+        self.context:ClearHoverForRect(self, true)
+        for _, surfaceData in pairs(self.surfaces) do
+            self.context:RemoveSurfaceFromQuadtree(surfaceData)
+        end
+    end
     self:_invalidateStickySurfaces()
 
     ZO_ClearTable(self.surfaces)
     ZO_ClearTable(self.animations)
-
-    if self.quadtree then
-        self.quadtree:Clear()
-    end
-end
-
-function FlexRect:_getCursorPositionMouse()
-    return GetUIMousePosition()
-end
-
-function FlexRect:_getCursorPositionController()
-    return ZO_WorldMapScroll:GetCenter()
-end
-
-function FlexRect:_getStickyThresholdSq()
-    -- ZO_WorldMapStickyPin:UpdateThresholdDistance, driven by the normalized zoom
-    local panZoom = ZO_WorldMap_GetPanAndZoom and ZO_WorldMap_GetPanAndZoom()
-    local normalizedZoom = panZoom and panZoom:GetCurrentNormalizedZoom() or 0
-    local stickyDistance = zo_lerp(STICKY_DISTANCE_UNITS.MIN, STICKY_DISTANCE_UNITS.MAX, normalizedZoom)
-    return stickyDistance * stickyDistance
-end
-
-function FlexRect:_findStickySurface(cursorX, cursorY)
-    local W, H = self.W, self.H
-    if W <= 0 or H <= 0 then return end
-
-    local thresholdSq = self:_getStickyThresholdSq()
-    local thresholdPx = math.sqrt(thresholdSq)
-
-    local mr_x = cursorX - self.composite:GetLeft()
-    local mr_y = cursorY - self.composite:GetTop()
-
-    local n_size = 2 * thresholdPx / zo_min(W, H)
-    local results = self.quadtree:Query(mr_x / W, mr_y / H, n_size)
-
-    local composite = self.composite
-    local surfaces = self.surfaces
-    local nearestSurface, nearestDistanceSq
-    for i = 1, #results do
-        local surface = results[i].data
-        local surfaceData = surfaces[surface]
-        -- Mirrors ConsiderPin skipping hidden pins
-        if surfaceData and not composite:IsSurfaceHidden(surface.surfaceIndex) then
-            local centerX = surfaceData[1] * W + surfaceData[3]
-            local centerY = surfaceData[2] * H + surfaceData[4]
-            local dx, dy = mr_x - centerX, mr_y - centerY
-            local distanceSq = dx * dx + dy * dy
-            if distanceSq < thresholdSq and (not nearestDistanceSq or distanceSq < nearestDistanceSq) then
-                nearestSurface = surface
-                nearestDistanceSq = distanceSq
-            end
-        end
-    end
-
-    return nearestSurface, nearestDistanceSq
+    self.surfaceManager:ClearAllSurfaces()
 end
 
 function FlexRect:_invalidateStickySurface(surface)
-    if surface ~= self.stickySurface then return end
-    self:_invalidateStickySurfaces()
+    if self.context then
+        self.context:InvalidateStickySurface(surface)
+    end
 end
 
 function FlexRect:_invalidateStickySurfaces()
-    self.stickySurface = nil
-    self.stickyDistanceSq = nil
-
     if self.context then
         self.context:InvalidateSticky(self)
     end
 end
 
-function FlexRect:_onUpdate()
-    local x, y = self.composite:GetLeft(), self.composite:GetTop()
-    local m_x, m_y = self:_getCursorPosition()
-
-    local W, H = self.W, self.H
-    local mn_x, mn_y = (m_x - x) / W, (m_y - y) / H
-
-    -- TODO: need some arbitrary width and height...
-    -- 100 px, normalize for w and h
-    local n_size = 64 / W
-    local results = self.quadtree:Query(mn_x, mn_y, n_size)
-
-    -- TODO: check if result is different
-
-    -- df('%d', #results)
-
-    local filtered = self._filteredHash
-    ZO_ClearNumericallyIndexedTable(filtered)
-
-    local mr_x, mr_y = m_x - x, m_y - y
-    for _, result in ipairs(results) do
-        local surface = result.data
-        local surfaceData = self.surfaces[surface]
-
-        local r_x, r_y = surfaceData[1] * W + surfaceData[3], surfaceData[2] * H + surfaceData[4]
-        local halfSurfaceWidth, halfSurfaceHeight = surfaceData[5] / 1.75, surfaceData[6] / 1.75  -- arbitrary selected 1.75
-
-        if r_x + halfSurfaceWidth > mr_x and
-        r_x - halfSurfaceWidth < mr_x and
-        r_y - halfSurfaceHeight < mr_y and
-        r_y + halfSurfaceHeight > mr_y then
-            filtered[#filtered+1] = surface
-        end
-    end
-
-    -- df('%d', #filtered)
-
-    local previousMouseOver = self.mouseOver
-    local mouseOver = {}  -- TODO: avoid table creation
-    self.mouseOver = mouseOver
-
-    local added = {}
-    local surfaces = self.surfaces
-
-    for i = 1, #filtered do
-        local surface = filtered[i]
-
-        mouseOver[surface] = true
-
-        if not previousMouseOver[surface] then
-            added[surface] = true
-        end
-    end
-
-    for surface in pairs(previousMouseOver) do
-        if not mouseOver[surface] then
-            local surfaceData = surfaces[surface]
-            local tag = surfaceData.tag
-            self._onMouseExit(tag, surface, self)
-            self:_updateSurface(surface)
-        end
-    end
-
-    for surface in pairs(added) do
-        self._onMouseEnter(surfaces[surface].tag, surface, self)
-        self:_updateSurface(surface)
-    end
-end
-
--- TODO: should they be part of class or instance?
-local ownInformationTooltip = false
--- local shouldLayout = false
-
-local function GetTooltipCreator(pinTooltipInfo)
-    if IsInGamepadPreferredMode() then
-        return pinTooltipInfo.gamepadCreator or pinTooltipInfo.creator
-    end
-    return pinTooltipInfo.creator
-end
-
-function FlexRect:_layoutTooltipGamepad(resetScroll)
-    local info = self.pinTooltipInfo
-    if not info then return end
-
-    local creator = GetTooltipCreator(info)
-    if not creator then return end
-
-    local surfaces = {}
-    for surface in pairs(self.mouseOver) do
-        local layout = true
-        if info.hasTooltip then
-            layout = info.hasTooltip(self.surfaces[surface].tag)
-        end
-
-        if layout then
-            surfaces[#surfaces + 1] = surface
-        end
-    end
-
-    -- While the map info panel is open vanilla suppresses the world map tooltip.
-    -- Don't append lines that would otherwise show stale content once it closes.
-    if #surfaces == 0 or ZO_WorldMap_IsWorldMapInfoShowing() or ZO_WorldMap_IsKeepInfoShowing() then
-        ownInformationTooltip = false
-        return
-    end
-
-    -- If the tooltip is already visible vanilla has fired the show callback this frame.
-    local SUPPRESS_CALLBACK = not not ZO_WorldMap_IsTooltipShowing()
-    local tooltip = ZO_WorldMap_ShowGamepadTooltip(resetScroll, SUPPRESS_CALLBACK)
-    if not tooltip then return end
-
-    ownInformationTooltip = true
-
-    for i = 1, #surfaces do
-        creator(self.surfaces[surfaces[i]].tag, tooltip)
-    end
-end
-
-function FlexRect:_layoutTooltip(resetScroll)
-    if IsInGamepadPreferredMode() then
-        self:_layoutTooltipGamepad(resetScroll)
-        return
-    end
-
-    local informationTooltip = ZO_WorldMap_GetTooltipForMode(ZO_MAP_TOOLTIP_MODE.INFORMATION)
-
-    local surfacesByMode = {}
-    for surface in pairs(self.mouseOver) do
-        local info = self.pinTooltipInfo
-        if info and info.tooltip and info.creator then
-            local layout = true
-
-            -- TODO: vanilla esoui\ingame\map\worldmap.lua has more complex logic here, probably useful
-
-            if layout and info.hasTooltip then
-                layout = info.hasTooltip(self.surfaces[surface].tag)
-            end
-
-            if layout then
-                surfacesByMode[info.tooltip] = surfacesByMode[info.tooltip] or {}
-                table.insert(surfacesByMode[info.tooltip], surface)
-            end
-        end
-    end
-    if next(surfacesByMode) == nil then return end
-
-    local infoWasFresh =
-        surfacesByMode[ZO_MAP_TOOLTIP_MODE.INFORMATION] and
-        not informationTooltip:IsHidden() and
-        not (informationTooltip.animation and informationTooltip.animation:IsPlaying()) and
-        informationTooltip.GetOwner and informationTooltip:GetOwner() ~= nil
-
-    for mode, surfaces in pairs(surfacesByMode) do
-        local tt = ZO_WorldMap_GetTooltipForMode(mode)
-        local isFading = tt.animation and tt.animation:IsPlaying()
-        local hasOwner = tt.GetOwner and tt:GetOwner() ~= nil
-        local isFresh  = not tt:IsHidden() and not isFading and hasOwner
-
-        if not isFresh then
-            if mode == ZO_MAP_TOOLTIP_MODE.KEEP then
-                tt:SetHidden(false)
-                if tt.animation then tt.animation:Stop() end
-                tt:SetAlpha(1)
-            else
-                InitializeTooltip(tt, self.composite)
-            end
-        end
-        -- else: vanilla (or us) already populated this frame — append, don't wipe
-
-        if mode == ZO_MAP_TOOLTIP_MODE.INFORMATION then
-            ownInformationTooltip = true
-        end
-    end
-
-    if surfacesByMode[ZO_MAP_TOOLTIP_MODE.INFORMATION] then
-        if infoWasFresh then
-            informationTooltip:AddVerticalPadding(5)   -- separator between vanilla and ours
-        end
-        for _, surface in ipairs(surfacesByMode[ZO_MAP_TOOLTIP_MODE.INFORMATION]) do
-            self.pinTooltipInfo.creator(self.surfaces[surface].tag)
-            informationTooltip:AddVerticalPadding(5)
-        end
-        informationTooltip:AddVerticalPadding(-5)
-    end
-
-    for mode, surfaces in pairs(surfacesByMode) do
-        if mode ~= ZO_MAP_TOOLTIP_MODE.INFORMATION then
-            for _, surface in ipairs(surfaces) do
-                self.pinTooltipInfo.creator(self.surfaces[surface].tag)
-            end
-        end
-    end
-
-    -- reanchor everything
-    local prevControl = nil
-    local placeAbove = GuiMouse:GetTop() > (GuiRoot:GetHeight() / 2)
-    local placeLeft  = GuiMouse:GetLeft() > (GuiRoot:GetWidth() / 2)
-    for _, mode in ipairs(ZO_WORLD_MAP_TOOLTIP_ORDER) do
-        local tooltipControl = ZO_WorldMap_GetTooltipForMode(mode)
-        if tooltipControl and not tooltipControl:IsHidden() then
-            tooltipControl:ClearAnchors()
-            if prevControl then
-                if placeLeft then
-                    if placeAbove then
-                        tooltipControl:SetAnchor(BOTTOMRIGHT, prevControl, TOPRIGHT, 0, -5)
-                    else
-                        tooltipControl:SetAnchor(TOPRIGHT, prevControl, BOTTOMRIGHT, 0, 5)
-                    end
-                else
-                    if placeAbove then
-                        tooltipControl:SetAnchor(BOTTOMLEFT, prevControl, TOPLEFT, 0, -5)
-                    else
-                        tooltipControl:SetAnchor(TOPLEFT, prevControl, BOTTOMLEFT, 0, 5)
-                    end
-                end
-            else
-                if placeLeft then
-                    tooltipControl:SetAnchor(RIGHT, GuiMouse, LEFT, -32, 0)
-                else
-                    tooltipControl:SetAnchor(LEFT, GuiMouse, RIGHT, 32, 0)
-                end
-            end
-            prevControl = tooltipControl
-        end
-    end
-end
-
-local TOOLTIP_HOOKED = false
-function FlexRect:InitializeTooltipHook()
-    -- TODO: implement something better
-    -- if self.tooltipHooked then return end
-    -- self.tooltipHooked = true
-
-    if TOOLTIP_HOOKED then return end
-    TOOLTIP_HOOKED = true
-
-    ZO_PostHook(_G, 'ZO_WorldMap_HideAllTooltips', function()
-        ownInformationTooltip = false
-    end)
-
-    ZO_PostHook(_G, 'ZO_WorldMap_HideAllTooltipsLater', function()
-        if not ownInformationTooltip then return end
-
-        if IsInGamepadPreferredMode() then
-            -- Hiding is deferred on gamepad and the tooltip is cleared and rebuilt
-            -- by vanilla on the next update, so only release our ownership marker.
-            ownInformationTooltip = false
-            return
-        end
-
-        local tt = ZO_WorldMap_GetTooltipForMode(ZO_MAP_TOOLTIP_MODE.INFORMATION)
-        if not tt:IsHidden() then
-            ClearTooltip(tt)
-        else
-            ownInformationTooltip = false
-        end
-    end)
-end
-
 function FlexRect:AddTooltip(pinTooltipInfo)
+    local previousInfo = self.pinTooltipInfo
     self.pinTooltipInfo = pinTooltipInfo
 
-    self:InitializeTooltipHook()
+    EnsureTooltipHooks()
 
-    -- TODO: check to not add hook twice
-    ZO_PostHook(self, '_onMouseEnter', function()
-        -- df('Update triggered by LibSurfaceTools')
-        -- WORLD_MAP_MANAGER:UpdatePinTooltips()
-        WORLD_MAP_MANAGER.pinTooltipIsDirty = true
-        WORLD_MAP_MANAGER:UpdateMouseoverTooltips()
-    end)
+    if self.context and previousInfo ~= pinTooltipInfo then
+        self.context:OnFlexRectTooltipChanged(self)
+    end
 
-    ZO_PostHook(self, '_onMouseExit', function()
-        -- TODO: be sure to remove surface from self.mouseOver first
-        WORLD_MAP_MANAGER.pinTooltipIsDirty = true
-        WORLD_MAP_MANAGER:UpdateMouseoverTooltips()
-    end)
+    return self
+end
 
-    ZO_PostHook(WORLD_MAP_MANAGER, 'UpdatePinTooltips', function(self_, resetScroll)
-        self.shouldLayout = true
-        self.resetTooltipScroll = resetScroll
-    end)
+function FlexRect:RemoveTooltip()
+    local previousInfo = self.pinTooltipInfo
+    self.pinTooltipInfo = nil
 
-    ZO_PostHook(WORLD_MAP_MANAGER, 'UpdateMouseoverTooltips', function(self_, resetScroll)
-        -- df('Update mouseover tooltips called')
+    if self.context and previousInfo ~= nil then
+        self.context:OnFlexRectTooltipChanged(self)
+    end
 
-        if not self.shouldLayout then return end
-        self.shouldLayout = false
-
-        self:_layoutTooltip(self.resetTooltipScroll)
-    end)
+    return self
 end
 
 addon.Tools = {
@@ -1200,5 +1400,6 @@ EVENT_MANAGER:RegisterForEvent(EVENT_NAMESPACE, EVENT_ADD_ON_LOADED --[[@as inte
 LibSurfaceTools = addon
 
 IMP_LibSurfaceTools__Quadtree = nil
+---@diagnostic disable-next-line: assign-type-mismatch
 IMP_LibSurfaceTools__class = nil
 IMP_LibSurfaceTools__SurfaceManager = nil
